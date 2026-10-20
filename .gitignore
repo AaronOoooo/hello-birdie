@@ -1,0 +1,12 @@
+
+# Python environment and cache
+.venv/
+__pycache__/
+*.pyc
+
+# Downloaded speech models and voices
+models/
+voices/
+
+# Local audio recordings
+*.wav
