@@ -1,4 +1,4 @@
-"""Hello Birdie v0.0.3: timed local voice question and answer."""
+"""Hello Birdie v0.0.4: timed local voice question and answer."""
 
 import json
 import subprocess
@@ -178,22 +178,27 @@ def ask_birdie(question):
     return " ".join(result["message"]["content"].split())
 
 
-def speak(answer, folder):
+def load_voice():
+    from piper import PiperVoice
+    voice_path = ROOT / "voices" / (VOICE + ".onnx")
+    return PiperVoice.load(str(voice_path))
+
+
+def generate_speech(voice, answer, filename):
+    with wave.open(str(filename), "wb") as output:
+        voice.synthesize_wav(answer, output)
+
+
+def speak(answer, folder, voice):
     speech = folder / "speech.wav"
     playback = folder / "playback.wav"
 
     timed(
         "Speech generation",
-        subprocess.run,
-        [
-            sys.executable, "-m", "piper",
-            "--data-dir", str(ROOT / "voices"),
-            "-m", VOICE,
-            "-f", str(speech),
-        ],
-        input=answer,
-        text=True,
-        check=True,
+        generate_speech,
+        voice,
+        answer,
+        speech,
     )
 
     with wave.open(str(speech), "rb") as source:
@@ -220,7 +225,7 @@ def speak(answer, folder):
 
 
 def main():
-    print("Hello Birdie v0.0.3")
+    print("Hello Birdie v0.0.4")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
     model = timed(
@@ -229,43 +234,61 @@ def main():
         str(ROOT / "models" / "vosk-model-small-en-us-0.15"),
     )
 
+    print("Loading Birdie's voice...", flush=True)
+    voice = timed("Piper import and voice loading", load_voice)
+    print("Ready. Models stay loaded while Birdie is running.", flush=True)
+
     with tempfile.TemporaryDirectory(prefix="hello-birdie-") as temporary:
         folder = Path(temporary)
         recording = folder / "question.wav"
 
-        input("\nPress Enter when ready to ask your question.")
-        interaction_started = time.perf_counter()
-        print(
-            "Speak now. Recording stops after a short quiet pause.",
-            flush=True,
-        )
-        heard_speech = timed(
-            "Recording", record_until_quiet, recording
-        )
-        if not heard_speech:
-            print("No clear speech detected. Run Birdie again to retry.")
-            return
+        while True:
+            command = input(
+                "\nPress Enter to speak, or type q and press Enter to quit: "
+            ).strip().lower()
 
-        print("Recognizing...", flush=True)
-        question = timed("Transcription", transcribe, model, recording)
-        if not question:
-            print("No speech detected. Run the script again to retry.")
-            return
+            if command == "q":
+                print("Birdie stopped.")
+                break
 
-        print(f"\nYou said: {question}")
-        print("Birdie is thinking...", flush=True)
-        answer = timed("LLM answer", ask_birdie, question)
-        if not answer:
-            raise RuntimeError("The language model returned an empty answer.")
+            if command:
+                print("Press Enter without typing to begin recording.")
+                continue
 
-        print(f"\nBirdie: {answer}", flush=True)
-        print("Preparing speech...", flush=True)
-        speak(answer, folder)
-        elapsed = time.perf_counter() - interaction_started
-        print(
-            f"\n[Timer] Full interaction, recording through end of playback: {elapsed:.2f} seconds",
-            flush=True,
-        )
+            interaction_started = time.perf_counter()
+            print(
+                "Speak now. Recording stops after a short quiet pause.",
+                flush=True,
+            )
+            heard_speech = timed(
+                "Recording", record_until_quiet, recording
+            )
+            if not heard_speech:
+                print("No clear speech detected. Try again.")
+                continue
+
+            print("Recognizing...", flush=True)
+            question = timed("Transcription", transcribe, model, recording)
+            if not question:
+                print("No words recognized. Try again.")
+                continue
+
+            print(f"\nYou said: {question}")
+            print("Birdie is thinking...", flush=True)
+            answer = timed("LLM answer", ask_birdie, question)
+            if not answer:
+                print("The language model returned an empty answer. Try again.")
+                continue
+
+            print(f"\nBirdie: {answer}", flush=True)
+            print("Preparing speech...", flush=True)
+            speak(answer, folder, voice)
+
+            elapsed = time.perf_counter() - interaction_started
+            print(
+                f"\n[Timer] Full interaction, recording through end of playback: {elapsed:.2f} seconds",
+                flush=True,
+            )
 
 
 if __name__ == "__main__":
