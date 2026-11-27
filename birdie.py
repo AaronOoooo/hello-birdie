@@ -1,6 +1,7 @@
-"""Hello Birdie v0.0.7: timed local voice question and answer."""
+"""Hello Birdie v0.0.9: timed local voice question and answer."""
 
 import json
+from contextlib import contextmanager
 import subprocess
 import sys
 import tempfile
@@ -143,7 +144,7 @@ def record_until_quiet(filename):
 
 def ask_birdie(question):
     payload = {
-        "model": "qwen2.5:0.5b",
+        "model": "gemma3:1b",
         "keep_alive": "5m",
         "options": {
             "num_thread": 2,
@@ -219,14 +220,14 @@ def speak(answer, folder, voice):
     timed(
         "Audio playback (includes tone, pause, and spoken answer)",
         subprocess.run,
-        ["aplay", str(playback)],
+        ["paplay", str(playback)],
         check=True,
     )
 
 
 
 
-def handle_volume(words):
+def _handle_relative_volume(words):
     """Handle system volume commands without using the LLM."""
     import re
 
@@ -289,6 +290,87 @@ def handle_volume(words):
     except (OSError, subprocess.SubprocessError) as error:
         print(f"Volume control error: {error}", flush=True)
         return "I could not change the volume."
+
+
+
+def handle_volume(words):
+    """Handle exact percentages and keep volume requests out of the LLM."""
+    import re
+
+    small = (
+        "zero one two three four five six seven eight nine ten eleven "
+        "twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+    ).split()
+    numbers = {name: value for value, name in enumerate(small)}
+
+    for value, name in enumerate(
+        "twenty thirty forty fifty sixty seventy eighty ninety".split(), 2
+    ):
+        numbers[name] = value * 10
+        for unit in range(1, 10):
+            numbers[name + " " + small[unit]] = value * 10 + unit
+
+    numbers.update({
+        "one hundred": 100,
+        "a hundred": 100,
+        "hundred": 100,
+    })
+
+    match = re.fullmatch(
+        r"(?:(?:set|turn|change|raise|lower|increase|decrease) )?"
+        r"(?:the )?volume(?: up| down)?(?: to)? (.+?)(?: percent)?",
+        words,
+    )
+    amount = match.group(1) if match else ""
+    target = int(amount) if amount.isdigit() else numbers.get(amount)
+
+    if target is not None:
+        if not 0 <= target <= 100:
+            return "Choose a volume between zero and one hundred percent."
+
+        try:
+            def audio(*args):
+                return subprocess.run(
+                    ["pactl", *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=5,
+                ).stdout.strip()
+
+            sink = audio("get-default-sink")
+            audio("set-sink-volume", sink, f"{target}%")
+
+            if target > 0:
+                audio("set-sink-mute", sink, "0")
+
+            levels = re.findall(
+                r"(\d+)%",
+                audio("get-sink-volume", sink),
+            )
+            if not levels or any(int(level) != target for level in levels):
+                return "The audio system did not confirm the requested volume."
+
+            return f"Volume set to {target} percent."
+
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Volume control error: {error}", flush=True)
+            return "I could not set the volume."
+
+    if words in {"up", "down"}:
+        words = "volume " + words
+
+    response = _handle_relative_volume(words)
+    if response is not None:
+        return response
+
+    if "volume" in words.split():
+        return (
+            "Try saying set the volume to twenty five percent, "
+            "or volume up or down."
+        )
+
+    return None
 
 
 def handle_action(question):
@@ -469,8 +551,101 @@ def wait_for_wake(model):
             microphone.stdout.close()
 
 
+
+@contextmanager
+def quiet_pandora():
+    """Temporarily lower existing Pianobar streams, then restore them."""
+    def pactl(*args):
+        result = subprocess.run(
+            ["pactl", *args],
+            capture_output=True, text=True,
+            check=True, timeout=5,
+        )
+        return result.stdout
+
+    def streams():
+        return json.loads(pactl("--format=json", "list", "sink-inputs"))
+
+    def identity(stream):
+        props = stream.get("properties", {})
+        return (
+            stream["index"],
+            props.get("application.process.id"),
+            props.get("object.serial"),
+            props.get("application.process.binary"),
+        )
+
+    saved = []
+    errors = (
+        OSError, subprocess.SubprocessError,
+        ValueError, KeyError, TypeError,
+    )
+
+    try:
+        try:
+            for stream in streams():
+                props = stream.get("properties", {})
+                if props.get("application.process.binary") != "pianobar":
+                    continue
+                if stream.get("mute"):
+                    continue
+
+                original = [
+                    int(v["value"]) for v in stream["volume"].values()
+                ]
+                if not original:
+                    continue
+
+                lowered = [round(v * 0.10) for v in original]
+
+                # Save before changing audio in case Ctrl+C interrupts.
+                saved.append((identity(stream), original))
+                pactl(
+                    "set-sink-input-volume",
+                    str(stream["index"]),
+                    *map(str, lowered),
+                )
+
+            if saved:
+                print(
+                    "[Audio] Pandora lowered while Birdie listens and answers.",
+                    flush=True,
+                )
+        except errors as error:
+            print(f"[Audio] Could not lower all music: {error}", flush=True)
+
+        yield
+
+    finally:
+        if saved:
+            try:
+                current = {identity(s): s for s in streams()}
+
+                for key, original in saved:
+                    if key not in current:
+                        continue
+
+                    try:
+                        pactl(
+                            "set-sink-input-volume",
+                            str(key[0]),
+                            *map(str, original),
+                        )
+                        print("[Audio] Pandora volume restored.", flush=True)
+                    except errors as error:
+                        print(
+                            f"[Audio] Could not restore Pandora: {error}",
+                            flush=True,
+                        )
+            except errors as error:
+                print(
+                    f"[Audio] Could not check music for restoration: {error}",
+                    flush=True,
+                )
+
+
 def main():
-    print("Hello Birdie v0.0.7")
+    print("Hello Birdie v0.0.9")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
     model = timed(
@@ -494,48 +669,49 @@ def main():
         while True:
             wait_for_wake(model)
 
-            # The wake microphone is closed before Birdie speaks.
-            # A fresh recording starts after the acknowledgment.
-            speak("Yes?", folder, voice)
+            with quiet_pandora():
+                # The wake microphone is closed before Birdie speaks.
+                # A fresh recording starts after the acknowledgment.
+                speak("Yes?", folder, voice)
 
-            interaction_started = time.perf_counter()
-            print(
-                "Speak now. Recording stops after a short quiet pause.",
-                flush=True,
-            )
-            heard_speech = timed(
-                "Recording", record_until_quiet, recording
-            )
-            if not heard_speech:
-                print("No clear speech detected. Returning to wake listening.")
-                continue
+                interaction_started = time.perf_counter()
+                print(
+                    "Speak now. Recording stops after a short quiet pause.",
+                    flush=True,
+                )
+                heard_speech = timed(
+                    "Recording", record_until_quiet, recording
+                )
+                if not heard_speech:
+                    print("No clear speech detected. Returning to wake listening.")
+                    continue
 
-            print("Recognizing...", flush=True)
-            question = timed("Transcription", transcribe, model, recording)
-            if not question:
-                print("No words recognized. Returning to wake listening.")
-                continue
+                print("Recognizing...", flush=True)
+                question = timed("Transcription", transcribe, model, recording)
+                if not question:
+                    print("No words recognized. Returning to wake listening.")
+                    continue
 
-            print(f"\nYou said: {question}")
-            answer = timed("Action check", handle_action, question)
-            if answer is None:
-                print("Birdie is thinking...", flush=True)
-                answer = timed("LLM answer", ask_birdie, question)
+                print(f"\nYou said: {question}")
+                answer = timed("Action check", handle_action, question)
+                if answer is None:
+                    print("Birdie is thinking...", flush=True)
+                    answer = timed("LLM answer", ask_birdie, question)
 
-            if not answer:
-                print("No answer returned. Returning to wake listening.")
-                continue
+                if not answer:
+                    print("No answer returned. Returning to wake listening.")
+                    continue
 
-            print(f"\nBirdie: {answer}", flush=True)
-            print("Preparing speech...", flush=True)
-            speak(answer, folder, voice)
+                print(f"\nBirdie: {answer}", flush=True)
+                print("Preparing speech...", flush=True)
+                speak(answer, folder, voice)
 
-            elapsed = time.perf_counter() - interaction_started
-            print(
-                f"\n[Timer] Command interaction, excluding wake detection "
-                f"and acknowledgment: {elapsed:.2f} seconds",
-                flush=True,
-            )
+                elapsed = time.perf_counter() - interaction_started
+                print(
+                    f"\n[Timer] Command interaction, excluding wake detection "
+                    f"and acknowledgment: {elapsed:.2f} seconds",
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":
