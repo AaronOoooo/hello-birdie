@@ -1,9 +1,10 @@
-"""Hello Birdie v0.0.1: one local voice question and answer."""
+"""Hello Birdie v0.0.2: timed local voice question and answer."""
 
 import json
 import subprocess
 import sys
 import tempfile
+import time
 import wave
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -13,6 +14,14 @@ from vosk import Model, KaldiRecognizer, SetLogLevel
 
 ROOT = Path(__file__).resolve().parent
 VOICE = "en_GB-southern_english_female-low"
+
+
+def timed(label, function, *args, **kwargs):
+    started = time.perf_counter()
+    result = function(*args, **kwargs)
+    elapsed = time.perf_counter() - started
+    print(f"[Timer] {label}: {elapsed:.2f} seconds", flush=True)
+    return result
 
 
 def transcribe(model, filename):
@@ -28,7 +37,14 @@ def transcribe(model, filename):
 
 def ask_birdie(question):
     payload = {
-        "model": "qwen2.5:1.5b",
+        "model": "qwen2.5:0.5b",
+        "keep_alive": "5m",
+        "options": {
+            "num_thread": 2,
+            "num_ctx": 512,
+            "num_predict": 64,
+            "temperature": 0,
+        },
         "stream": False,
         "messages": [
             {
@@ -49,6 +65,10 @@ def ask_birdie(question):
     )
     with urlopen(request, timeout=180) as response:
         result = json.load(response)
+    loading = result.get("load_duration", 0) / 1e9
+    print(f"[Timer] Model loading (included in answer time): {loading:.2f} seconds", flush=True)
+    if result.get("done_reason") == "length":
+        print("Note: the answer reached the output limit.", flush=True)
     return " ".join(result["message"]["content"].split())
 
 
@@ -56,7 +76,9 @@ def speak(answer, folder):
     speech = folder / "speech.wav"
     playback = folder / "playback.wav"
 
-    subprocess.run(
+    timed(
+        "Speech generation",
+        subprocess.run,
         [
             sys.executable, "-m", "piper",
             "--data-dir", str(ROOT / "voices"),
@@ -83,23 +105,35 @@ def speak(answer, folder):
         output.setparams(params)
         output.writeframes(tone.tobytes() + pause + audio)
 
-    subprocess.run(["aplay", str(playback)], check=True)
+    timed(
+        "Audio playback (includes tone, pause, and spoken answer)",
+        subprocess.run,
+        ["aplay", str(playback)],
+        check=True,
+    )
 
 
 def main():
-    print("Hello Birdie v0.0.1")
+    print("Hello Birdie v0.0.2")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
-    model = Model(str(ROOT / "models" / "vosk-model-small-en-us-0.15"))
+    model = timed(
+        "Speech recognition model loading",
+        Model,
+        str(ROOT / "models" / "vosk-model-small-en-us-0.15"),
+    )
 
     with tempfile.TemporaryDirectory(prefix="hello-birdie-") as temporary:
         folder = Path(temporary)
         recording = folder / "question.wav"
 
         input("\nPress Enter when ready to ask your question.")
+        interaction_started = time.perf_counter()
         print("Speak now. Recording for 8 seconds...", flush=True)
 
-        subprocess.run(
+        timed(
+            "Recording",
+            subprocess.run,
             [
                 "arecord", "-D", "plughw:CARD=Device,DEV=0",
                 "-f", "S16_LE", "-r", "16000",
@@ -109,20 +143,25 @@ def main():
         )
 
         print("Recognizing...", flush=True)
-        question = transcribe(model, recording)
+        question = timed("Transcription", transcribe, model, recording)
         if not question:
             print("No speech detected. Run the script again to retry.")
             return
 
         print(f"\nYou said: {question}")
         print("Birdie is thinking...", flush=True)
-        answer = ask_birdie(question)
+        answer = timed("LLM answer", ask_birdie, question)
         if not answer:
             raise RuntimeError("The language model returned an empty answer.")
 
         print(f"\nBirdie: {answer}", flush=True)
         print("Preparing speech...", flush=True)
         speak(answer, folder)
+        elapsed = time.perf_counter() - interaction_started
+        print(
+            f"\n[Timer] Full interaction, recording through end of playback: {elapsed:.2f} seconds",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
