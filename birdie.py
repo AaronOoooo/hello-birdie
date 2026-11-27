@@ -1,4 +1,4 @@
-"""Hello Birdie v0.0.4: timed local voice question and answer."""
+"""Hello Birdie v0.0.6: timed local voice question and answer."""
 
 import json
 import subprocess
@@ -224,8 +224,174 @@ def speak(answer, folder, voice):
     )
 
 
+
+
+def handle_volume(words):
+    """Handle system volume commands without using the LLM."""
+    import re
+
+    up = {
+        "volume up", "turn volume up", "turn the volume up",
+        "turn up the volume", "increase volume",
+        "increase the volume", "turn it up",
+    }
+    down = {
+        "volume down", "turn volume down", "turn the volume down",
+        "turn down the volume", "decrease volume",
+        "decrease the volume", "lower the volume", "turn it down",
+    }
+    report = {
+        "what is the volume", "what is the volume level",
+        "check volume", "check the volume", "current volume",
+    }
+
+    if words not in up | down | report:
+        return None
+
+    def audio_command(*arguments):
+        result = subprocess.run(
+            ["/usr/bin/pactl", *arguments],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    try:
+        sink = audio_command("get-default-sink")
+        if not sink:
+            return "I could not find the audio output."
+
+        details = audio_command("get-sink-volume", sink)
+        levels = [int(value) for value in re.findall(r"(\d+)%", details)]
+        if not levels:
+            return "I could not read the volume."
+
+        current = max(levels)
+
+        if words in report:
+            muted = audio_command("get-sink-mute", sink)
+            if muted.endswith("yes"):
+                return f"Volume is {current} percent, and audio is muted."
+            return f"Volume is {current} percent."
+
+        adjustment = 5 if words in up else -5
+        target = max(0, min(100, current + adjustment))
+        audio_command("set-sink-volume", sink, f"{target}%")
+
+        # Turning volume up also restores muted audio.
+        if words in up:
+            audio_command("set-sink-mute", sink, "0")
+
+        return f"Volume set to {target} percent."
+
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Volume control error: {error}", flush=True)
+        return "I could not change the volume."
+
+
+def handle_action(question):
+    """Return a response for supported actions, otherwise None."""
+    import os
+    import re
+
+    words = re.sub(r"[^a-z0-9 ]", " ", question.lower())
+    words = " ".join(words.split())
+    if words.endswith(" please"):
+        words = words[:-7].strip()
+    if words.startswith("please "):
+        words = words[7:].strip()
+
+    volume_answer = handle_volume(words)
+    if volume_answer is not None:
+        return volume_answer
+
+    launch_commands = {
+        "start pandora",
+        "open pandora",
+        "launch pandora",
+        "start pianobar",
+        "open pianobar",
+        "launch pianobar",
+    }
+    if words not in launch_commands:
+        return None
+
+    def player_running():
+        check = subprocess.run(
+            ["pgrep", "-u", str(os.getuid()), "-x", "pianobar"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return check.returncode == 0
+
+    if player_running():
+        return "Pandora is already running."
+
+    launcher = Path.home() / ".local" / "bin" / "pandora"
+    if not launcher.is_file():
+        return "I could not find your Pandora launcher."
+
+    # Import the desktop session connection when Birdie runs over SSH.
+    environment = os.environ.copy()
+    desktop = subprocess.run(
+        ["systemctl", "--user", "show-environment"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if desktop.returncode != 0:
+        return "I could not access your desktop session."
+
+    allowed = {
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR",
+        "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS",
+    }
+    for line in desktop.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in allowed:
+            environment[key] = value
+
+    if not environment.get("DISPLAY"):
+        return "I could not find the desktop display."
+
+    # Save launcher errors locally without printing account configuration.
+    log_dir = Path.home() / ".local" / "state" / "hello-birdie"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "pandora-launch.log"
+
+    try:
+        with log_path.open("a") as log:
+            subprocess.Popen(
+                [
+                    "/usr/bin/lxterminal",
+                    "--no-remote",
+                    "-e", str(launcher),
+                ],
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
+                start_new_session=True,
+            )
+
+        # Confirm the player process appeared, not that playback succeeded.
+        for _ in range(15):
+            if player_running():
+                return "Pandora has started."
+            time.sleep(0.2)
+
+        print(f"Pandora did not start. Launcher log: {log_path}", flush=True)
+        return "I could not start Pandora. Please check the terminal."
+
+    except OSError as error:
+        print(f"Pandora launch error: {error}", flush=True)
+        return "I could not open the Pandora terminal."
+
+
 def main():
-    print("Hello Birdie v0.0.4")
+    print("Hello Birdie v0.0.6")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
     model = timed(
@@ -274,8 +440,10 @@ def main():
                 continue
 
             print(f"\nYou said: {question}")
-            print("Birdie is thinking...", flush=True)
-            answer = timed("LLM answer", ask_birdie, question)
+            answer = timed("Action check", handle_action, question)
+            if answer is None:
+                print("Birdie is thinking...", flush=True)
+                answer = timed("LLM answer", ask_birdie, question)
             if not answer:
                 print("The language model returned an empty answer. Try again.")
                 continue
