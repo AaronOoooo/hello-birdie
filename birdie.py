@@ -1,4 +1,4 @@
-"""Hello Birdie v0.0.2: timed local voice question and answer."""
+"""Hello Birdie v0.0.3: timed local voice question and answer."""
 
 import json
 import subprocess
@@ -33,6 +33,112 @@ def transcribe(model, filename):
                 parts.append(json.loads(recognizer.Result()).get("text", ""))
         parts.append(json.loads(recognizer.FinalResult()).get("text", ""))
     return " ".join(filter(None, parts))
+
+
+
+def record_until_quiet(filename):
+    """Record until speech is followed by quiet, with bounded waiting."""
+    import os
+    import select
+
+    rate = 16000
+    threshold = 350
+    silence_limit = 1.3
+    speech_wait_limit = 8.0
+    maximum_duration = 20.0
+
+    chunks = []
+    speech_started = False
+    loud_duration = 0.0
+    quiet_duration = 0.0
+    pending = b""
+
+    command = [
+        "arecord", "-q",
+        "-D", "plughw:CARD=Device,DEV=0",
+        "-t", "raw", "-f", "S16_LE",
+        "-r", str(rate), "-c", "1",
+    ]
+
+    with tempfile.TemporaryFile() as errors:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        )
+        started = time.perf_counter()
+
+        try:
+            while True:
+                elapsed = time.perf_counter() - started
+
+                if elapsed >= maximum_duration:
+                    print("Maximum recording time reached.", flush=True)
+                    break
+
+                if not speech_started and elapsed >= speech_wait_limit:
+                    print("No clear speech detected before timeout.", flush=True)
+                    break
+
+                ready, _, _ = select.select(
+                    [process.stdout], [], [], 0.25
+                )
+                if not ready:
+                    if process.poll() is not None:
+                        errors.seek(0)
+                        detail = errors.read().decode(errors="replace")
+                        raise RuntimeError("Microphone recording stopped: " + detail)
+                    continue
+
+                data = os.read(process.stdout.fileno(), 3200)
+                if not data:
+                    errors.seek(0)
+                    detail = errors.read().decode(errors="replace")
+                    raise RuntimeError("Microphone stream ended: " + detail)
+
+                pending += data
+                usable = len(pending) - len(pending) % 2
+                if not usable:
+                    continue
+
+                data, pending = pending[:usable], pending[usable:]
+                chunks.append(data)
+
+                samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                duration = len(samples) / rate
+
+                if rms >= threshold:
+                    loud_duration += duration
+                    quiet_duration = 0.0
+                    if not speech_started and loud_duration >= 0.15:
+                        speech_started = True
+                        print("Speech detected...", flush=True)
+                else:
+                    loud_duration = 0.0
+                    if speech_started:
+                        quiet_duration += duration
+                        if quiet_duration >= silence_limit:
+                            print("Finished listening.", flush=True)
+                            break
+
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+
+    with wave.open(str(filename), "wb") as output:
+        output.setnchannels(1)
+        output.setsampwidth(2)
+        output.setframerate(rate)
+        output.writeframes(b"".join(chunks))
+
+    return speech_started
 
 
 def ask_birdie(question):
@@ -114,7 +220,7 @@ def speak(answer, folder):
 
 
 def main():
-    print("Hello Birdie v0.0.2")
+    print("Hello Birdie v0.0.3")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
     model = timed(
@@ -129,18 +235,16 @@ def main():
 
         input("\nPress Enter when ready to ask your question.")
         interaction_started = time.perf_counter()
-        print("Speak now. Recording for 8 seconds...", flush=True)
-
-        timed(
-            "Recording",
-            subprocess.run,
-            [
-                "arecord", "-D", "plughw:CARD=Device,DEV=0",
-                "-f", "S16_LE", "-r", "16000",
-                "-c", "1", "-d", "8", str(recording),
-            ],
-            check=True,
+        print(
+            "Speak now. Recording stops after a short quiet pause.",
+            flush=True,
         )
+        heard_speech = timed(
+            "Recording", record_until_quiet, recording
+        )
+        if not heard_speech:
+            print("No clear speech detected. Run Birdie again to retry.")
+            return
 
         print("Recognizing...", flush=True)
         question = timed("Transcription", transcribe, model, recording)
