@@ -1,4 +1,4 @@
-"""Hello Birdie v0.0.6: timed local voice question and answer."""
+"""Hello Birdie v0.0.7: timed local voice question and answer."""
 
 import json
 import subprocess
@@ -390,8 +390,87 @@ def handle_action(question):
         return "I could not open the Pandora terminal."
 
 
+
+def wait_for_wake(model):
+    """Listen locally until Hello Birdie is recognized."""
+    import os
+    import re
+    import select
+
+    recognizer = KaldiRecognizer(model, 16000)
+    pattern = re.compile(r"\bhello (birdie|birdy)\b")
+
+    with tempfile.TemporaryFile() as errors:
+        microphone = subprocess.Popen(
+            [
+                "arecord", "-q",
+                "-D", "plughw:CARD=Device,DEV=0",
+                "-t", "raw", "-f", "S16_LE",
+                "-r", "16000", "-c", "1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=errors,
+        )
+        last_audio = time.monotonic()
+
+        try:
+            print(
+                '\nWaiting for "Hello, Birdie"... '
+                '(Ctrl+C to exit)',
+                flush=True,
+            )
+
+            while True:
+                ready, _, _ = select.select(
+                    [microphone.stdout], [], [], 0.25
+                )
+
+                if not ready:
+                    if (
+                        microphone.poll() is not None
+                        or time.monotonic() - last_audio > 10
+                    ):
+                        errors.seek(0)
+                        detail = errors.read().decode(errors="replace")
+                        raise RuntimeError(
+                            "Wake microphone stopped delivering audio. " + detail
+                        )
+                    continue
+
+                data = os.read(microphone.stdout.fileno(), 3200)
+                if not data:
+                    errors.seek(0)
+                    detail = errors.read().decode(errors="replace")
+                    raise RuntimeError("Wake microphone stream ended. " + detail)
+
+                last_audio = time.monotonic()
+
+                if recognizer.AcceptWaveform(data):
+                    text = json.loads(
+                        recognizer.Result()
+                    ).get("text", "")
+                else:
+                    text = json.loads(
+                        recognizer.PartialResult()
+                    ).get("partial", "")
+
+                if pattern.search(text):
+                    print(f"Wake detected: {text}", flush=True)
+                    return
+
+        finally:
+            if microphone.poll() is None:
+                microphone.terminate()
+            try:
+                microphone.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                microphone.kill()
+                microphone.wait()
+            microphone.stdout.close()
+
+
 def main():
-    print("Hello Birdie v0.0.6")
+    print("Hello Birdie v0.0.7")
     print("Loading local speech recognition...", flush=True)
     SetLogLevel(-1)
     model = timed(
@@ -402,24 +481,22 @@ def main():
 
     print("Loading Birdie's voice...", flush=True)
     voice = timed("Piper import and voice loading", load_voice)
-    print("Ready. Models stay loaded while Birdie is running.", flush=True)
+    print(
+        'Ready. Say "Hello, Birdie", wait for "Yes?", '
+        "then ask your question.",
+        flush=True,
+    )
 
     with tempfile.TemporaryDirectory(prefix="hello-birdie-") as temporary:
         folder = Path(temporary)
         recording = folder / "question.wav"
 
         while True:
-            command = input(
-                "\nPress Enter to speak, or type q and press Enter to quit: "
-            ).strip().lower()
+            wait_for_wake(model)
 
-            if command == "q":
-                print("Birdie stopped.")
-                break
-
-            if command:
-                print("Press Enter without typing to begin recording.")
-                continue
+            # The wake microphone is closed before Birdie speaks.
+            # A fresh recording starts after the acknowledgment.
+            speak("Yes?", folder, voice)
 
             interaction_started = time.perf_counter()
             print(
@@ -430,13 +507,13 @@ def main():
                 "Recording", record_until_quiet, recording
             )
             if not heard_speech:
-                print("No clear speech detected. Try again.")
+                print("No clear speech detected. Returning to wake listening.")
                 continue
 
             print("Recognizing...", flush=True)
             question = timed("Transcription", transcribe, model, recording)
             if not question:
-                print("No words recognized. Try again.")
+                print("No words recognized. Returning to wake listening.")
                 continue
 
             print(f"\nYou said: {question}")
@@ -444,8 +521,9 @@ def main():
             if answer is None:
                 print("Birdie is thinking...", flush=True)
                 answer = timed("LLM answer", ask_birdie, question)
+
             if not answer:
-                print("The language model returned an empty answer. Try again.")
+                print("No answer returned. Returning to wake listening.")
                 continue
 
             print(f"\nBirdie: {answer}", flush=True)
@@ -454,7 +532,8 @@ def main():
 
             elapsed = time.perf_counter() - interaction_started
             print(
-                f"\n[Timer] Full interaction, recording through end of playback: {elapsed:.2f} seconds",
+                f"\n[Timer] Command interaction, excluding wake detection "
+                f"and acknowledgment: {elapsed:.2f} seconds",
                 flush=True,
             )
 
